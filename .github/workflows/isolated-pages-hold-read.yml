@@ -1,0 +1,35 @@
+name: Isolated Pages hold refusal and recovery
+on:
+  push:
+    branches: [pages-preview-hold-probe-784c31a7, pages-preview-hold-recover-784c31a7]
+permissions:
+  contents: read
+concurrency:
+  group: pages-isolated-preview-write
+  cancel-in-progress: false
+jobs:
+  refuse-other-candidate:
+    if: github.repository_id == '1487631203' && github.ref == 'refs/heads/pages-preview-hold-probe-784c31a7' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify a different candidate has no write slot
+        run: node trial/hold-probe.mjs
+  recover:
+    if: github.repository_id == '1487631203' && github.ref == 'refs/heads/pages-preview-hold-recover-784c31a7' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Observe the existing deployment using GET only
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node trial/hold-recover.mjs
