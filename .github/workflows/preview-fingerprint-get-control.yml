@@ -1,0 +1,21 @@
+name: Pages prior deployment fingerprint GET control
+on:
+  push:
+    branches: [pages-preview-fingerprint-get-08fe589d]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.repository_id == '1487631203' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check both prior deployment fingerprints with GET only
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node trial/probe-cloud.mjs
