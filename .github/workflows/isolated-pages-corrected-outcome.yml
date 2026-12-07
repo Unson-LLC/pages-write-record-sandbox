@@ -1,0 +1,28 @@
+name: Append the verified corrected Pages outcome
+on:
+  push:
+    branches: [pages-ledger-outcome-08fe589d]
+permissions:
+  contents: read
+jobs:
+  app-fixture:
+    if: github.repository_id == '1487631203' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
+        id: writer
+        with:
+          app-id: ${{ vars.PAGES_SANDBOX_APP_ID }}
+          private-key: ${{ secrets.PAGES_SANDBOX_APP_PRIVATE_KEY }}
+          owner: Unson-LLC
+          repositories: pages-write-record-sandbox
+          permission-contents: write
+      - name: Append and read back the fixed outcome
+        env:
+          PAGES_FIXTURE_INSTALLATION_TOKEN: ${{ steps.writer.outputs.token }}
+          PAGES_FIXTURE_INSTALLATION_ID: ${{ steps.writer.outputs.installation-id }}
+        run: node trial/append-corrected-outcome.mjs
