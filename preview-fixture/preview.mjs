@@ -8,22 +8,28 @@ import { bundleDigest, bundleUrl } from './pin-wrangler.mjs';
 
 const REPOSITORY = 'Unson-LLC/pages-write-record-sandbox';
 const REPOSITORY_ID = 1487631203;
-const WORKFLOW_REF = 'refs/heads/pages-preview-check-37a9c27b';
+const WORKFLOW_REF = 'refs/heads/pages-preview-check-1b402ac0';
 const PRODUCTION_REF = 'reserved-no-production-upload';
-const INTENT_COMMIT = 'f36f11daeca35c7a4887512f9e7c23695088391f';
+const INTENT_COMMIT = 'a79a8b91c174e8d02eea95f1fe4e3e8f27c5829a';
+const PRIOR_OUTCOME = 'f6f6142c9f3d2b7e4a7812a1326575dcd2c44628';
+const PRIOR_INTENT_ID = '37a9c27b-c39d-4908-8516-ae7aae44f9d9';
+const PRIOR_PROJECT = 'record-preview-' + PRIOR_INTENT_ID.replaceAll('-', '');
+const PRIOR_BRANCH = 'check-' + PRIOR_INTENT_ID;
+const PRIOR_DIGEST = '521c99b3af53c64aa80731ae2373cc21e750fd50d0a1cda83fdb8fd17d0e12a7';
+const GITHUB = 'https://api.github.com/repos/' + REPOSITORY;
 const API = 'https://api.cloudflare.com/client/v4';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 export const FIXTURE = Object.freeze({
   sha: '5541541a27b3d68bdb28f4f5ed793184a4bfb55a',
-  runId: 70001843,
+  runId: 70001881,
   attempt: 1,
-  intentId: '37a9c27b-c39d-4908-8516-ae7aae44f9d9',
+  intentId: '1b402ac0-5dc5-4a2b-9ac0-aab20b81d965',
   artifactDigest: '275bd08b9501ce408b671d3c864d7bc8b3fd69f28cda35ec23906cdff9fff60d',
 });
 
 const digest = (data) => createHash('sha256').update(data).digest('hex');
-const project = 'record-preview-' + FIXTURE.intentId.replaceAll('-', '');
+const project = PRIOR_PROJECT;
 const preview = 'check-' + FIXTURE.intentId;
 const marker = 'pages-intent:' + FIXTURE.intentId;
 const projectPath = '/pages/projects/' + project;
@@ -51,18 +57,22 @@ export function isolatedPush(env, event, checkoutSha) {
 }
 
 function checkIntent(receipt) {
-  requireCondition(receipt.sha === INTENT_COMMIT);
-  const intent = JSON.parse(receipt.message);
-  requireCondition(intent.v === 1 && intent.kind === 'intent');
+  requireCondition(receipt.ref?.ref === 'refs/heads/pages-ledger-connection' &&
+    receipt.ref.object?.sha === INTENT_COMMIT && receipt.ref.object.type === 'commit');
+  requireCondition(receipt.commit?.sha === INTENT_COMMIT && receipt.commit.parents?.length === 1 &&
+    receipt.commit.parents[0]?.sha === PRIOR_OUTCOME);
+  const intent = JSON.parse(receipt.commit.message);
+  requireCondition(intent.v === 1 && intent.kind === 'intent' && intent.source === 'push' &&
+    intent.after === FIXTURE.sha && intent.afterCfDigest === PRIOR_DIGEST);
   for (const [key, value] of Object.entries(FIXTURE)) {
     requireCondition(intent[key] === value);
   }
 }
 
-async function onlyPage(read, path) {
-  const query = (page) => path + '?page=' + page + '&per_page=2';
+async function completeList(read, path, maximum = 1) {
+  const query = (page) => path + '?page=' + page + '&per_page=3';
   const first = await read(query(1));
-  requireCondition(Array.isArray(first.result) && first.result.length <= 1);
+  requireCondition(Array.isArray(first.result) && first.result.length <= maximum);
   if (first.result_info?.page !== undefined) requireCondition(first.result_info.page === 1);
   if (first.result_info?.total_count !== undefined) {
     requireCondition(first.result_info.total_count === first.result.length &&
@@ -78,8 +88,23 @@ async function onlyPage(read, path) {
 function verifyProject(item) {
   requireCondition(item?.name === project && item.production_branch === PRODUCTION_REF &&
     item.subdomain === project + '.pages.dev' && typeof item.id === 'string' &&
-    item.id.length > 0 && !item.source && !item.canonical_deployment && !item.latest_deployment);
+    item.id.length > 0 && !item.source);
   return item.id;
+}
+
+function classifyDeployments(entries, projectId, priorFingerprint) {
+  const priorIndex = entries.findIndex((entry) => typeof entry?.id === 'string' &&
+    UUID.test(entry.id.toLowerCase()) && digest(entry.id.toLowerCase()) === priorFingerprint);
+  requireCondition(priorIndex !== -1);
+  const previous = entries[priorIndex];
+  const trigger = previous.deployment_trigger;
+  requireCondition(previous.project_id === projectId && previous.project_name === project &&
+    previous.environment === 'preview' && trigger?.type === 'ad_hoc' &&
+    trigger.metadata?.branch === PRIOR_BRANCH && trigger.metadata.branch !== preview &&
+    trigger.metadata.commit_message === 'pages-intent:' + PRIOR_INTENT_ID &&
+    trigger.metadata.commit_hash === FIXTURE.sha && previous.latest_stage?.name === 'deploy' &&
+    previous.latest_stage.status === 'success');
+  return entries.find((_, index) => index !== priorIndex);
 }
 
 function securePreviewUrl(value, suffix, validLabel) {
@@ -127,7 +152,7 @@ function matchesBuild(html) {
   return markers?.length === 1 && markers[0] === expectedBuild;
 }
 
-export async function observe(io, limit = 18) {
+export async function observe(io, limit = 18, priorFingerprint = PRIOR_DIGEST) {
   let attemptedWrite = false;
   const finish = (terminalState) => ({ terminalState, observedAt: new Date(io.now()).toISOString() });
   try {
@@ -139,22 +164,28 @@ export async function observe(io, limit = 18) {
     requireCondition(verified?.status === 'active' &&
       Date.parse(verified.expires_on) - io.now() > 5 * 60 * 1000 &&
       (!verified.not_before || Date.parse(verified.not_before) <= io.now()));
-    requireCondition((await onlyPage(io.read, '/pages/projects')).length === 0);
+    const [listedProject] = await completeList(io.read, '/pages/projects');
+    const projectId = verifyProject(listedProject);
+    requireCondition(verifyProject((await io.read(projectPath)).result) === projectId);
+    const deploymentPath = projectPath + '/deployments';
+    async function currentCandidate(maximum) {
+      return classifyDeployments(await completeList(io.read, deploymentPath, maximum),
+        projectId, priorFingerprint);
+    }
+    requireCondition(await currentCandidate(1) === undefined);
+    checkIntent(await io.intent());
 
     attemptedWrite = true;
-    const projectId = verifyProject((await io.create(project, PRODUCTION_REF)).result);
-    requireCondition(verifyProject((await io.read(projectPath)).result) === projectId);
-    requireCondition((await onlyPage(io.read, projectPath + '/deployments')).length === 0);
     await io.deploy({ project, preview, sha: FIXTURE.sha, marker });
 
     for (let attempt = 0; attempt < limit; attempt += 1) {
-      const [deployment] = await onlyPage(io.read, projectPath + '/deployments');
+      const deployment = await currentCandidate(2);
       const match = deployment ? verifyDeployment(deployment, projectId) : null;
       if (match) {
         const pages = await Promise.all(match.urls.map(io.html));
         if (pages.every((page) => Buffer.isBuffer(page) && digest(page) === expectedIndexDigest &&
           matchesBuild(page.toString('utf8')))) {
-          const [latest] = await onlyPage(io.read, projectPath + '/deployments');
+          const latest = await currentCandidate(2);
           const confirmed = latest ? verifyDeployment(latest, projectId) : null;
           requireCondition(confirmed?.id === match.id && confirmed.ended === match.ended &&
             confirmed.urls.every((url, index) => url.href === match.urls[index].href));
@@ -203,18 +234,20 @@ async function cli() {
     requireCondition(version.version === '4.37.1' &&
       bundleDigest(readFileSync(bundleUrl)) === '2746a7b48549a693f8a62c86234c42704785212c2ab3e3b1f54268d7d0b74851');
 
-    async function cloud(path, body) {
+    async function cloud(path) {
       const response = await getJson(API + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + token },
       });
       requireCondition(response.success === true);
       return response;
     }
     const accountPath = '/accounts/' + account;
     const result = await observe({
-      intent: () => getJson('https://api.github.com/repos/' + REPOSITORY + '/git/commits/' + INTENT_COMMIT),
+      intent: async () => ({
+        ref: await getJson(GITHUB + '/git/ref/heads/pages-ledger-connection'),
+        commit: await getJson(GITHUB + '/git/commits/' + INTENT_COMMIT),
+      }),
       artifact: () => readFileSync(archive),
       prepare: () => {
         dir = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'pages-preview-'));
@@ -226,8 +259,6 @@ async function cli() {
       },
       verify: () => cloud('/user/tokens/verify'),
       read: (path) => cloud(accountPath + path),
-      create: (name, productionBranch) =>
-        cloud(accountPath + '/pages/projects', { name, production_branch: productionBranch }),
       deploy: ({ project: name, preview: branch, sha, marker: message }) => {
         runQuiet(process.execPath, [
           wrapper, 'pages', 'deploy', dir, '--project-name', name, '--branch', branch,

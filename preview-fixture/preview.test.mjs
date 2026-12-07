@@ -10,18 +10,25 @@ import { singlePost } from './pin-wrangler.mjs';
 
 const TIME = Date.parse('2026-12-08T00:00:00Z');
 const ID = 'ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb';
-const suffix = FIXTURE.intentId.replaceAll('-', '');
+const priorId = '37a9c27b-c39d-4908-8516-ae7aae44f9d9';
+const suffix = priorId.replaceAll('-', '');
 const project = 'record-preview-' + suffix;
 const branch = 'check-' + FIXTURE.intentId;
 const domain = project + '.pages.dev';
 const alias = 'https://' + branch + '.' + domain;
-const shortAlias = 'https://' + branch.slice(0, 28) + '.' + domain;
+const shortAlias = 'https://' + branch.slice(0, -14).replace(/-$/u, '') + '.' + domain;
 const projectId = 'synthetic-project';
 const URL_FIXTURE = 'https://abcd1234.' + domain;
 const projectPath = '/pages/projects/' + project;
+const priorMarker = '521c99b3af53c64aa80731ae2373cc21e750fd50d0a1cda83fdb8fd17d0e12a7';
+const priorUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const priorFingerprint = createHash('sha256').update(priorUuid).digest('hex');
+const prep = 'a79a8b91c174e8d02eea95f1fe4e3e8f27c5829a';
 const record = {
-  sha: 'f36f11daeca35c7a4887512f9e7c23695088391f',
-  message: JSON.stringify({ v: 1, kind: 'intent', ...FIXTURE }),
+  ref: { ref: 'refs/heads/pages-ledger-connection', object: { sha: prep, type: 'commit' } },
+  commit: { sha: prep, parents: [{ sha: 'f6f6142c9f3d2b7e4a7812a1326575dcd2c44628' }],
+    message: JSON.stringify({ v: 1, kind: 'intent', ...FIXTURE, source: 'push',
+      after: FIXTURE.sha, afterCfDigest: priorMarker }) },
 };
 const archivePath = fileURLToPath(new URL('./site.tar', import.meta.url));
 const archive = readFileSync(archivePath);
@@ -29,8 +36,13 @@ const index = execFileSync('tar', ['-xOf', archivePath, 'index.html']);
 const indexDigest = createHash('sha256').update(index).digest('hex');
 
 function makeFixture(options = {}) {
-  const calls = { create: 0, deploy: 0, polls: 0, html: 0 };
+  const calls = { deploy: 0, polls: 0, html: 0 };
+  let intentReads = 0;
   const config = { id: projectId, name: project, production_branch: 'reserved-no-production-upload', subdomain: domain };
+  const priorDeployment = { id: priorUuid, project_id: config.id, project_name: project,
+    environment: 'preview', deployment_trigger: { type: 'ad_hoc', metadata: { branch: 'check-' + priorId,
+      commit_message: 'pages-intent:' + priorId, commit_hash: FIXTURE.sha } },
+    latest_stage: { name: 'deploy', status: options.priorStatus ?? 'success' } };
   const deployed = () => ({
     id: ID.toUpperCase(),
     environment: 'preview',
@@ -48,28 +60,25 @@ function makeFixture(options = {}) {
   return {
     calls,
     io: {
-      intent: () => options.intent ?? record,
+      intent: () => {
+        intentReads += 1;
+        return options.losePrepAt === intentReads ? null : (options.intent ?? record);
+      },
       artifact: () => options.artifact ?? archive,
       prepare: () => indexDigest,
       verify: () => ({ result: options.verified ?? { status: 'active', expires_on: '2026-12-08T01:00:00Z' } }),
-      create(name, production) {
-        calls.create += 1;
-        assert.equal(name, project);
-        assert.equal(production, config.production_branch);
-        if (options.createUnknown) throw internal;
-        return { result: config };
-      },
       read(path) {
         if (path === projectPath) return { result: config };
-        if (path === '/pages/projects?page=1&per_page=2') return listed(options.projects ?? []);
-        assert.equal(path, projectPath + '/deployments?page=1&per_page=2');
-        if (calls.deploy === 0) return listed([]);
+        if (path === '/pages/projects?page=1&per_page=3') return listed(options.projects ?? [config]);
+        assert.equal(path, projectPath + '/deployments?page=1&per_page=3');
+        if (calls.deploy === 0) return listed(options.existingDeployment ? [priorDeployment, deployed()] : [priorDeployment]);
         calls.polls += 1;
-        if (options.hiddenSecond) return { result: [deployed()], result_info: { total_count: 2 } };
-        if (options.delayed && calls.polls === 1) return listed([]);
+        if (options.hiddenSecond) return { result: [priorDeployment, deployed()], result_info: { total_count: 3 } };
+        if (options.delayed && calls.polls === 1) return listed([priorDeployment]);
         const item = deployed();
         options.edit?.(item, calls);
-        return listed(options.duplicate ? [item, item] : [item]);
+        if (options.noPrior) return listed([item]);
+        return listed(options.duplicate ? [priorDeployment, item, item] : [priorDeployment, item]);
       },
       deploy(args) {
         calls.deploy += 1;
@@ -90,19 +99,19 @@ function makeFixture(options = {}) {
 
 test('simulated successful preview outputs only terminal state, observed time and normalized UUID fingerprint', async () => {
   const { io, calls } = makeFixture({ delayed: true });
-  assert.deepEqual(await observe(io), {
+  assert.deepEqual(await observe(io, 18, priorFingerprint), {
     terminalState: 'success',
     observedAt: new Date(TIME).toISOString(),
     deploymentFingerprint: createHash('sha256').update(ID).digest('hex'),
   });
-  assert.deepEqual(calls, { create: 1, deploy: 1, polls: 3, html: 2 });
+  assert.deepEqual(calls, { deploy: 1, polls: 3, html: 2 });
 });
 
 test('a long branch uses only the bound shortened alias returned by the API', async () => {
   assert.equal(branch.length, 42);
   const { io, calls } = makeFixture({ shortAlias: true });
-  assert.equal((await observe(io)).terminalState, 'success');
-  assert.deepEqual(calls, { create: 1, deploy: 1, polls: 2, html: 2 });
+  assert.equal((await observe(io, 18, priorFingerprint)).terminalState, 'success');
+  assert.deepEqual(calls, { deploy: 1, polls: 2, html: 2 });
 });
 
 for (const [description, edit] of [
@@ -122,7 +131,7 @@ for (const [description, edit] of [
 ]) {
   test('rejects ' + description + ' before HTML lookup', async () => {
     const { io, calls } = makeFixture({ edit });
-    assert.equal((await observe(io, 2)).terminalState, 'unconfirmed');
+    assert.equal((await observe(io, 2, priorFingerprint)).terminalState, 'unconfirmed');
     assert.equal(calls.html, 0);
     assert.equal(calls.deploy, 1);
   });
@@ -130,25 +139,29 @@ for (const [description, edit] of [
 
 for (const [description, options] of [
   ['tampered artifact', { artifact: Buffer.from('invalid fixture') }],
-  ['different fixed receipt', { intent: { ...record, sha: 'a'.repeat(40) } }],
-  ['nonempty account', { projects: [{ name: 'already-exists' }] }],
+  ['different fixed receipt', { intent: { ...record, ref: { ...record.ref, object: { ...record.ref.object, sha: 'a'.repeat(40) } } } }],
+  ['another project', { projects: [{ name: 'unknown' }] }],
+  ['an extra project alongside the approved existing one', { projects: [{ name: project }, { name: 'unknown' }] }],
+  ['an existing deployment on the candidate branch', { existingDeployment: true }],
+  ['no existing project', { projects: [] }],
+  ['previous preview still active', { priorStatus: 'active' }],
+  ['PREP no longer current before uploading', { losePrepAt: 2 }],
   ['unverified expiry', { verified: { status: 'active' } }],
   ['insufficient remaining token validity', { verified: { status: 'active', expires_on: '2026-12-08T00:04:59Z' } }],
 ]) {
   test('simulated preflight stops on ' + description, async () => {
     const { io, calls } = makeFixture(options);
-    assert.equal((await observe(io)).terminalState, 'blocked');
-    assert.equal(calls.create, 0);
+    assert.equal((await observe(io, 18, priorFingerprint)).terminalState, 'blocked');
     assert.equal(calls.deploy, 0);
   });
 }
 
 for (const [description, options] of [
-  ['unknown project creation', { createUnknown: true }],
   ['unknown upload', { uploadUnknown: true }],
   ['cancellation', { edit: (d) => { d.latest_stage.status = 'canceled'; } }],
   ['delayed terminal observation', { edit: (d) => { d.latest_stage.status = 'active'; } }],
   ['duplicate deployments', { duplicate: true }],
+  ['the previous deployment disappeared', { noPrior: true }],
   ['more deployments behind pagination', { hiddenSecond: true }],
   ['wrong build SHA', { edit: (d) => { d.deployment_trigger.metadata.commit_hash = 'a'.repeat(40); } }],
   ['non-preview environment', { edit: (d) => { d.environment = 'production'; } }],
@@ -160,16 +173,15 @@ for (const [description, options] of [
 ]) {
   test('simulated ' + description + ' stays unconfirmed and never retries the write', async () => {
     const { io, calls } = makeFixture(options);
-    assert.deepEqual(await observe(io, 3), { terminalState: 'unconfirmed', observedAt: new Date(TIME).toISOString() });
-    assert.equal(calls.create, 1);
-    assert.equal(calls.deploy, options.createUnknown ? 0 : 1);
+    assert.deepEqual(await observe(io, 3, priorFingerprint), { terminalState: 'unconfirmed', observedAt: new Date(TIME).toISOString() });
+    assert.equal(calls.deploy, 1);
     if (description === 'foreign URL') assert.equal(calls.html, 0);
   });
 }
 
 test('only the initial push of the exact isolated branch may run', () => {
   const sha = 'a'.repeat(40);
-  const ref = 'refs/heads/pages-preview-check-37a9c27b';
+  const ref = 'refs/heads/pages-preview-check-1b402ac0';
   const env = {
     GITHUB_REPOSITORY: 'Unson-LLC/pages-write-record-sandbox', GITHUB_REPOSITORY_ID: '1487631203',
     GITHUB_REF: ref, GITHUB_EVENT_NAME: 'push', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: sha,
