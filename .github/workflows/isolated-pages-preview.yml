@@ -2,7 +2,7 @@ name: Isolated Pages preview evidence
 
 on:
   push:
-    branches: [pages-preview-check-1b402ac0]
+    branches: [pages-preview-corrected-08fe589d]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     if: >-
       github.repository == 'Unson-LLC/pages-write-record-sandbox' &&
       github.repository_id == '1487631203' &&
-      github.ref == 'refs/heads/pages-preview-check-1b402ac0' &&
+      github.ref == 'refs/heads/pages-preview-corrected-08fe589d' &&
       github.event_name == 'push' && github.event.created &&
       !github.event.deleted && !github.event.forced && github.run_attempt == 1
     runs-on: ubuntu-latest

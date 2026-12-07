@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { chain } from '../trial/record.mjs';
 import { FIXTURE, isolatedPush, observe } from './preview.mjs';
 import { singlePost } from './pin-wrangler.mjs';
 
@@ -20,15 +21,15 @@ const shortAlias = 'https://' + branch.slice(0, -14).replace(/-$/u, '') + '.' + 
 const projectId = 'synthetic-project';
 const URL_FIXTURE = 'https://abcd1234.' + domain;
 const projectPath = '/pages/projects/' + project;
-const priorMarker = '521c99b3af53c64aa80731ae2373cc21e750fd50d0a1cda83fdb8fd17d0e12a7';
+const priorMarker = chain.correction.record.correctedDigest;
 const priorUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const priorFingerprint = createHash('sha256').update(priorUuid).digest('hex');
-const prep = 'a79a8b91c174e8d02eea95f1fe4e3e8f27c5829a';
+const prep = chain.prep.sha;
 const record = {
   ref: { ref: 'refs/heads/pages-ledger-connection', object: { sha: prep, type: 'commit' } },
-  commit: { sha: prep, parents: [{ sha: 'f6f6142c9f3d2b7e4a7812a1326575dcd2c44628' }],
-    message: JSON.stringify({ v: 1, kind: 'intent', ...FIXTURE, source: 'push',
-      after: FIXTURE.sha, afterCfDigest: priorMarker }) },
+  commit: { sha: prep, parents: [{ sha: chain.abort.sha }],
+    message: JSON.stringify({ v: 1, sandboxOnly: true, kind: 'intent', ...FIXTURE, source: 'push',
+      after: FIXTURE.sha, afterCfDigest: priorMarker, basis: chain.prep.record.basis }) },
 };
 const archivePath = fileURLToPath(new URL('./site.tar', import.meta.url));
 const archive = readFileSync(archivePath);
@@ -69,6 +70,9 @@ function makeFixture(options = {}) {
       verify: () => ({ result: options.verified ?? { status: 'active', expires_on: '2026-12-08T01:00:00Z' } }),
       read(path) {
         if (path === projectPath) return { result: config };
+        if (path === projectPath + '/deployments/' + priorUuid) {
+          return { result: { ...priorDeployment, id: options.detailId ?? priorUuid.toUpperCase() } };
+        }
         if (path === '/pages/projects?page=1&per_page=3') return listed(options.projects ?? [config]);
         assert.equal(path, projectPath + '/deployments?page=1&per_page=3');
         if (calls.deploy === 0) return listed(options.existingDeployment ? [priorDeployment, deployed()] : [priorDeployment]);
@@ -145,6 +149,7 @@ for (const [description, options] of [
   ['an existing deployment on the candidate branch', { existingDeployment: true }],
   ['no existing project', { projects: [] }],
   ['previous preview still active', { priorStatus: 'active' }],
+  ['same list entry with different detail ID', { detailId: ID }],
   ['PREP no longer current before uploading', { losePrepAt: 2 }],
   ['unverified expiry', { verified: { status: 'active' } }],
   ['insufficient remaining token validity', { verified: { status: 'active', expires_on: '2026-12-08T00:04:59Z' } }],
@@ -179,9 +184,15 @@ for (const [description, options] of [
   });
 }
 
+test('the prior intent hash rejects the same deployment before upload', async () => {
+  const { io, calls } = makeFixture();
+  assert.equal((await observe(io, 2, chain.correction.record.oldDigest)).terminalState, 'blocked');
+  assert.deepEqual(calls, { deploy: 0, polls: 0, html: 0 });
+});
+
 test('only the initial push of the exact isolated branch may run', () => {
   const sha = 'a'.repeat(40);
-  const ref = 'refs/heads/pages-preview-check-1b402ac0';
+  const ref = 'refs/heads/pages-preview-corrected-08fe589d';
   const env = {
     GITHUB_REPOSITORY: 'Unson-LLC/pages-write-record-sandbox', GITHUB_REPOSITORY_ID: '1487631203',
     GITHUB_REF: ref, GITHUB_EVENT_NAME: 'push', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: sha,

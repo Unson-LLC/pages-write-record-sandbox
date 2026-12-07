@@ -5,31 +5,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { bundleDigest, bundleUrl } from './pin-wrangler.mjs';
+import { chain, verifyLedger } from '../trial/record.mjs';
+import { checkPrevious, completeList, project } from '../trial/cloud-evidence.mjs';
 
 const REPOSITORY = 'Unson-LLC/pages-write-record-sandbox';
 const REPOSITORY_ID = 1487631203;
-const WORKFLOW_REF = 'refs/heads/pages-preview-check-1b402ac0';
+const WORKFLOW_REF = 'refs/heads/pages-preview-corrected-08fe589d';
 const PRODUCTION_REF = 'reserved-no-production-upload';
-const INTENT_COMMIT = 'a79a8b91c174e8d02eea95f1fe4e3e8f27c5829a';
-const PRIOR_OUTCOME = 'f6f6142c9f3d2b7e4a7812a1326575dcd2c44628';
+const INTENT_COMMIT = chain.prep.sha;
+const PRIOR_OUTCOME = chain.abort.sha;
 const PRIOR_INTENT_ID = '37a9c27b-c39d-4908-8516-ae7aae44f9d9';
-const PRIOR_PROJECT = 'record-preview-' + PRIOR_INTENT_ID.replaceAll('-', '');
 const PRIOR_BRANCH = 'check-' + PRIOR_INTENT_ID;
-const PRIOR_DIGEST = '521c99b3af53c64aa80731ae2373cc21e750fd50d0a1cda83fdb8fd17d0e12a7';
+const PRIOR_DIGEST = chain.correction.record.correctedDigest;
 const GITHUB = 'https://api.github.com/repos/' + REPOSITORY;
 const API = 'https://api.cloudflare.com/client/v4';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 export const FIXTURE = Object.freeze({
   sha: '5541541a27b3d68bdb28f4f5ed793184a4bfb55a',
-  runId: 70001881,
+  runId: 70001882,
   attempt: 1,
-  intentId: '1b402ac0-5dc5-4a2b-9ac0-aab20b81d965',
+  intentId: '08fe589d-4b58-4f67-b6b2-2de4bdd9adf6',
   artifactDigest: '275bd08b9501ce408b671d3c864d7bc8b3fd69f28cda35ec23906cdff9fff60d',
 });
 
 const digest = (data) => createHash('sha256').update(data).digest('hex');
-const project = PRIOR_PROJECT;
 const preview = 'check-' + FIXTURE.intentId;
 const marker = 'pages-intent:' + FIXTURE.intentId;
 const projectPath = '/pages/projects/' + project;
@@ -62,27 +62,13 @@ function checkIntent(receipt) {
   requireCondition(receipt.commit?.sha === INTENT_COMMIT && receipt.commit.parents?.length === 1 &&
     receipt.commit.parents[0]?.sha === PRIOR_OUTCOME);
   const intent = JSON.parse(receipt.commit.message);
-  requireCondition(intent.v === 1 && intent.kind === 'intent' && intent.source === 'push' &&
-    intent.after === FIXTURE.sha && intent.afterCfDigest === PRIOR_DIGEST);
+  requireCondition(intent.v === 1 && intent.sandboxOnly === true && intent.kind === 'intent' &&
+    intent.source === 'push' && intent.after === FIXTURE.sha && intent.afterCfDigest === PRIOR_DIGEST &&
+    intent.basis?.amendedOutcome === chain.oldOutcome && intent.basis.correction === chain.correction.sha &&
+    intent.basis.abort === chain.abort.sha);
   for (const [key, value] of Object.entries(FIXTURE)) {
     requireCondition(intent[key] === value);
   }
-}
-
-async function completeList(read, path, maximum = 1) {
-  const query = (page) => path + '?page=' + page + '&per_page=3';
-  const first = await read(query(1));
-  requireCondition(Array.isArray(first.result) && first.result.length <= maximum);
-  if (first.result_info?.page !== undefined) requireCondition(first.result_info.page === 1);
-  if (first.result_info?.total_count !== undefined) {
-    requireCondition(first.result_info.total_count === first.result.length &&
-      (first.result_info.total_pages ?? 1) <= 1);
-  } else {
-    const second = await read(query(2));
-    requireCondition(Array.isArray(second.result) && second.result.length === 0);
-    if (second.result_info?.page !== undefined) requireCondition(second.result_info.page === 2);
-  }
-  return first.result;
 }
 
 function verifyProject(item) {
@@ -164,7 +150,7 @@ export async function observe(io, limit = 18, priorFingerprint = PRIOR_DIGEST) {
     requireCondition(verified?.status === 'active' &&
       Date.parse(verified.expires_on) - io.now() > 5 * 60 * 1000 &&
       (!verified.not_before || Date.parse(verified.not_before) <= io.now()));
-    const [listedProject] = await completeList(io.read, '/pages/projects');
+    const [listedProject] = await completeList(io.read, '/pages/projects', 1);
     const projectId = verifyProject(listedProject);
     requireCondition(verifyProject((await io.read(projectPath)).result) === projectId);
     const deploymentPath = projectPath + '/deployments';
@@ -172,7 +158,9 @@ export async function observe(io, limit = 18, priorFingerprint = PRIOR_DIGEST) {
       return classifyDeployments(await completeList(io.read, deploymentPath, maximum),
         projectId, priorFingerprint);
     }
-    requireCondition(await currentCandidate(1) === undefined);
+    const soleBaseline = await completeList(io.read, deploymentPath, 1);
+    requireCondition(soleBaseline.length === 1);
+    await checkPrevious(io.read, soleBaseline[0], projectId, priorFingerprint);
     checkIntent(await io.intent());
 
     attemptedWrite = true;
@@ -243,6 +231,7 @@ async function cli() {
       return response;
     }
     const accountPath = '/accounts/' + account;
+    await verifyLedger(true);
     const result = await observe({
       intent: async () => ({
         ref: await getJson(GITHUB + '/git/ref/heads/pages-ledger-connection'),
