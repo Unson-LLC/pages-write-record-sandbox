@@ -27,7 +27,6 @@ const project = 'record-preview-' + FIXTURE.intentId.replaceAll('-', '');
 const preview = 'check-' + FIXTURE.intentId;
 const marker = 'pages-intent:' + FIXTURE.intentId;
 const projectPath = '/pages/projects/' + project;
-const alias = preview + '.' + project + '.pages.dev';
 const expectedBuild = 'Build ' + FIXTURE.sha.slice(0, 12) + ' · main';
 
 function requireCondition(condition) {
@@ -78,27 +77,37 @@ async function onlyPage(read, path) {
 
 function verifyProject(item) {
   requireCondition(item?.name === project && item.production_branch === PRODUCTION_REF &&
-    item.subdomain === project + '.pages.dev' &&
-    !item.source && !item.canonical_deployment && !item.latest_deployment);
+    item.subdomain === project + '.pages.dev' && typeof item.id === 'string' &&
+    item.id.length > 0 && !item.source && !item.canonical_deployment && !item.latest_deployment);
+  return item.id;
+}
+
+function securePreviewUrl(value, suffix, validLabel) {
+  requireCondition(typeof value === 'string');
+  const parts = /^https:\/\/([a-z0-9-]+)([.][a-z0-9.-]+)\/?$/u.exec(value);
+  requireCondition(parts?.[0] === value && parts[2] === suffix && validLabel.test(parts[1]));
+  return { canonical: new URL(value), label: parts[1] };
 }
 
 function previewUrls(deployment) {
-  const direct = new URL(deployment.url);
-  const publish = new URL('https://' + alias + '/');
   const suffix = '.' + project + '.pages.dev';
-  const prefix = direct.hostname.slice(0, -suffix.length);
-  requireCondition(direct.protocol === 'https:' && direct.hostname.endsWith(suffix) &&
-    /^[0-9a-f]{8,40}$/u.test(prefix) && direct.hostname !== publish.hostname &&
-    !direct.username && !direct.password && !direct.port &&
-    direct.pathname === '/' && !direct.search && !direct.hash);
-  if (!deployment.aliases?.some((value) =>
-    value === publish.href || value === publish.origin || value === publish.hostname)) return null;
-  return [direct, publish];
+  const direct = securePreviewUrl(deployment.url, suffix, /^[0-9a-f]{8,40}$/u);
+  if (Array.isArray(deployment.aliases) && deployment.aliases.length === 0) return null;
+  requireCondition(Array.isArray(deployment.aliases) && deployment.aliases.length === 1);
+  const publish = securePreviewUrl(deployment.aliases[0], suffix,
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u);
+  // This fixture already uses a DNS-safe branch. Allow an API-returned prefix
+  // only when it retains at least 12 random hex digits from its intent.
+  const retainedEntropy = publish.label.slice('check-'.length).replaceAll('-', '');
+  requireCondition(preview.startsWith(publish.label) && retainedEntropy.length >= 12 &&
+    direct.canonical.hostname !== publish.canonical.hostname);
+  return [direct.canonical, publish.canonical];
 }
 
-function verifyDeployment(deployment) {
+function verifyDeployment(deployment, projectId) {
   const data = deployment.deployment_trigger?.metadata;
-  requireCondition(deployment.environment === 'preview' &&
+  requireCondition(deployment.project_id === projectId && deployment.project_name === project &&
+    deployment.environment === 'preview' &&
     deployment.deployment_trigger?.type === 'ad_hoc' &&
     data?.branch === preview &&
     data.commit_message === marker &&
@@ -124,7 +133,8 @@ export async function observe(io, limit = 18) {
   try {
     checkIntent(await io.intent());
     requireCondition(digest(io.artifact()) === FIXTURE.artifactDigest);
-    await io.prepare();
+    const expectedIndexDigest = await io.prepare();
+    requireCondition(typeof expectedIndexDigest === 'string' && /^[0-9a-f]{64}$/u.test(expectedIndexDigest));
     const verified = (await io.verify()).result;
     requireCondition(verified?.status === 'active' &&
       Date.parse(verified.expires_on) - io.now() > 5 * 60 * 1000 &&
@@ -132,19 +142,20 @@ export async function observe(io, limit = 18) {
     requireCondition((await onlyPage(io.read, '/pages/projects')).length === 0);
 
     attemptedWrite = true;
-    verifyProject((await io.create(project, PRODUCTION_REF)).result);
-    verifyProject((await io.read(projectPath)).result);
+    const projectId = verifyProject((await io.create(project, PRODUCTION_REF)).result);
+    requireCondition(verifyProject((await io.read(projectPath)).result) === projectId);
     requireCondition((await onlyPage(io.read, projectPath + '/deployments')).length === 0);
     await io.deploy({ project, preview, sha: FIXTURE.sha, marker });
 
     for (let attempt = 0; attempt < limit; attempt += 1) {
       const [deployment] = await onlyPage(io.read, projectPath + '/deployments');
-      const match = deployment ? verifyDeployment(deployment) : null;
+      const match = deployment ? verifyDeployment(deployment, projectId) : null;
       if (match) {
         const pages = await Promise.all(match.urls.map(io.html));
-        if (pages.every(matchesBuild)) {
+        if (pages.every((page) => Buffer.isBuffer(page) && digest(page) === expectedIndexDigest &&
+          matchesBuild(page.toString('utf8')))) {
           const [latest] = await onlyPage(io.read, projectPath + '/deployments');
-          const confirmed = latest ? verifyDeployment(latest) : null;
+          const confirmed = latest ? verifyDeployment(latest, projectId) : null;
           requireCondition(confirmed?.id === match.id && confirmed.ended === match.ended &&
             confirmed.urls.every((url, index) => url.href === match.urls[index].href));
           return { ...finish('success'), deploymentFingerprint: digest(match.id) };
@@ -209,8 +220,9 @@ async function cli() {
         dir = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'pages-preview-'));
         // The exact archive digest is checked before extraction.
         runQuiet('tar', ['-xf', archive, '-C', dir, '--', 'index.html'], { timeout: 10_000 });
-        requireCondition(statSync(join(dir, 'index.html')).isFile() &&
-          matchesBuild(readFileSync(join(dir, 'index.html'), 'utf8')));
+        const index = readFileSync(join(dir, 'index.html'));
+        requireCondition(statSync(join(dir, 'index.html')).isFile() && matchesBuild(index.toString('utf8')));
+        return digest(index);
       },
       verify: () => cloud('/user/tokens/verify'),
       read: (path) => cloud(accountPath + path),
@@ -236,7 +248,7 @@ async function cli() {
           redirect: 'error',
           signal: AbortSignal.timeout(6_000),
         });
-        return response.ok ? response.text() : '';
+        return response.ok ? Buffer.from(await response.arrayBuffer()) : Buffer.alloc(0);
       },
       now: Date.now,
       sleep: () => new Promise((resolve) => setTimeout(resolve, 3_000)),

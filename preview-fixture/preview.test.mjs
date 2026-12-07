@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { FIXTURE, isolatedPush, observe } from './preview.mjs';
 import { singlePost } from './pin-wrangler.mjs';
@@ -13,25 +15,32 @@ const project = 'record-preview-' + suffix;
 const branch = 'check-' + FIXTURE.intentId;
 const domain = project + '.pages.dev';
 const alias = 'https://' + branch + '.' + domain;
+const shortAlias = 'https://' + branch.slice(0, 28) + '.' + domain;
+const projectId = 'synthetic-project';
 const URL_FIXTURE = 'https://abcd1234.' + domain;
 const projectPath = '/pages/projects/' + project;
 const record = {
   sha: 'f36f11daeca35c7a4887512f9e7c23695088391f',
   message: JSON.stringify({ v: 1, kind: 'intent', ...FIXTURE }),
 };
-const archive = readFileSync(new URL('./site.tar', import.meta.url));
+const archivePath = fileURLToPath(new URL('./site.tar', import.meta.url));
+const archive = readFileSync(archivePath);
+const index = execFileSync('tar', ['-xOf', archivePath, 'index.html']);
+const indexDigest = createHash('sha256').update(index).digest('hex');
 
 function makeFixture(options = {}) {
   const calls = { create: 0, deploy: 0, polls: 0, html: 0 };
-  const config = { name: project, production_branch: 'reserved-no-production-upload', subdomain: domain };
+  const config = { id: projectId, name: project, production_branch: 'reserved-no-production-upload', subdomain: domain };
   const deployed = () => ({
     id: ID.toUpperCase(),
     environment: 'preview',
+    project_id: projectId,
+    project_name: project,
     deployment_trigger: { type: 'ad_hoc', metadata: {
       branch, commit_message: 'pages-intent:' + FIXTURE.intentId, commit_hash: FIXTURE.sha,
     } },
     latest_stage: { name: 'deploy', status: 'success', ended_on: '2026-12-08T00:00:12Z' },
-    aliases: [alias],
+    aliases: [options.shortAlias ? shortAlias : alias],
     url: URL_FIXTURE,
   });
   const listed = (result) => ({ result, result_info: { page: 1, total_pages: 1, total_count: result.length } });
@@ -41,7 +50,7 @@ function makeFixture(options = {}) {
     io: {
       intent: () => options.intent ?? record,
       artifact: () => options.artifact ?? archive,
-      prepare() {},
+      prepare: () => indexDigest,
       verify: () => ({ result: options.verified ?? { status: 'active', expires_on: '2026-12-08T01:00:00Z' } }),
       create(name, production) {
         calls.create += 1;
@@ -69,8 +78,9 @@ function makeFixture(options = {}) {
       },
       html(url) {
         calls.html += 1;
-        assert.ok([URL_FIXTURE + '/', alias + '/'].includes(url.href));
-        return options.htmlMismatch ? 'Build 000000000000 · main' : 'Build ' + FIXTURE.sha.slice(0, 12) + ' · main';
+        assert.ok([URL_FIXTURE + '/', (options.shortAlias ? shortAlias : alias) + '/'].includes(url.href));
+        if (options.htmlMismatch) return Buffer.from('Build 000000000000 · main');
+        return options.htmlSameBuildDifferentBytes ? Buffer.concat([index, Buffer.from(' ')]) : index;
       },
       now: () => TIME,
       sleep() {},
@@ -87,6 +97,36 @@ test('simulated successful preview outputs only terminal state, observed time an
   });
   assert.deepEqual(calls, { create: 1, deploy: 1, polls: 3, html: 2 });
 });
+
+test('a long branch uses only the bound shortened alias returned by the API', async () => {
+  assert.equal(branch.length, 42);
+  const { io, calls } = makeFixture({ shortAlias: true });
+  assert.equal((await observe(io)).terminalState, 'success');
+  assert.deepEqual(calls, { create: 1, deploy: 1, polls: 2, html: 2 });
+});
+
+for (const [description, edit] of [
+  ['other project ID', (d) => { d.project_id = 'different'; }],
+  ['other project name', (d) => { d.project_name = 'different'; }],
+  ['other source branch', (d) => { d.deployment_trigger.metadata.branch = 'different'; }],
+  ['other intent', (d) => { d.deployment_trigger.metadata.commit_message = 'pages-intent:different'; }],
+  ['unrelated alias', (d) => { d.aliases = ['https://unexpected.' + domain]; }],
+  ['low-entropy alias', (d) => { d.aliases = ['https://check-37a9c27b.' + domain]; }],
+  ['project root alias', (d) => { d.aliases = ['https://' + domain]; }],
+  ['other project alias', (d) => { d.aliases = ['https://' + branch + '.other.pages.dev']; }],
+  ['alias credentials', (d) => { d.aliases = [alias.replace('https://', 'https://user@')]; }],
+  ['alias with trailing whitespace', (d) => { d.aliases = [alias + '\n']; }],
+  ['non-root alias path', (d) => { d.aliases = [alias + '/unexpected']; }],
+  ['multiple aliases', (d) => { d.aliases = [alias, shortAlias]; }],
+  ['missing alias', (d) => { d.aliases = []; }],
+]) {
+  test('rejects ' + description + ' before HTML lookup', async () => {
+    const { io, calls } = makeFixture({ edit });
+    assert.equal((await observe(io, 2)).terminalState, 'unconfirmed');
+    assert.equal(calls.html, 0);
+    assert.equal(calls.deploy, 1);
+  });
+}
 
 for (const [description, options] of [
   ['tampered artifact', { artifact: Buffer.from('invalid fixture') }],
@@ -114,6 +154,8 @@ for (const [description, options] of [
   ['non-preview environment', { edit: (d) => { d.environment = 'production'; } }],
   ['foreign URL', { edit: (d) => { d.url = 'https://foreign.invalid'; } }],
   ['stale public Build', { htmlMismatch: true }],
+  ['matching Build but different HTML bytes', { htmlSameBuildDifferentBytes: true }],
+  ['different alias after HTML readback', { edit: (d, calls) => { if (calls.polls > 1) d.aliases = [shortAlias]; } }],
   ['second deployment after HTML readback', { edit: (d, calls) => { if (calls.polls > 1) d.id = '11111111-2222-4333-8444-555555555555'; } }],
 ]) {
   test('simulated ' + description + ' stays unconfirmed and never retries the write', async () => {
